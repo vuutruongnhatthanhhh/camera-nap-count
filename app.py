@@ -11,7 +11,6 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 import cv2
 import json
 import math
-import shutil
 import time
 import unicodedata
 from collections import Counter, defaultdict
@@ -19,7 +18,7 @@ from datetime import datetime
 from threading import Lock, Thread
 from urllib.parse import quote
 
-from flask import Flask, Response, jsonify, redirect, render_template, send_file
+from flask import Flask, Response, jsonify, redirect, render_template
 try:
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont   # ve chu tieng Viet co dau (cv2.putText khong ho tro)
@@ -142,16 +141,11 @@ SAMPLE_TIMEOUT = _env_float("SAMPLE_TIMEOUT", 8.0)   # qua thoi gian nay thi kho
 MOTION_MAX = _env_float("MOTION_MAX", 3.0)           # |diff| TB (muc xam, anh 320px) giua 2 frame lien tiep -> dang chuyen dong
 EXPOSURE_DRIFT = _env_float("EXPOSURE_DRIFT", 0.03)  # do sang TB lech > 3% giua cac frame -> canh bao
 
-SAVE_DIR = Path(__file__).resolve().parent / "static" / "saved_images"
-SAVE_DIR.mkdir(parents=True, exist_ok=True)
-REVIEW_DIR = SAVE_DIR / "review"
-REVIEW_DIR.mkdir(parents=True, exist_ok=True)
-DEBUG_DIR = SAVE_DIR / "debug"
+REPORT_DIR = Path(__file__).resolve().parent / "static" / "saved_images"
 REVIEW_CONFIDENCE = 0.70
 REVIEW_COUNT_SPREAD = 2
 REVIEW_ON_SHAPE_DISAGREEMENT = True
 CLASS_SHARE_REVIEW = 0.80
-file_lock = Lock()
 
 if not MODEL_PATH.exists():
     raise FileNotFoundError(f"Khong tim thay model: {MODEL_PATH}")
@@ -197,18 +191,15 @@ session_message = "Sẵn sàng đếm"
 session_id = 0
 countdown_deadline = 0.0
 
-latest_frame = None
 latest_jpeg = None
 
 latest_counts = {}
 latest_total = 0
 latest_detections = 0
 latest_recovered = 0
-latest_result_path = None
+latest_result_jpeg = None
 latest_result_filename = None
-latest_raw_path = None
 latest_review_frame = None
-latest_review_metadata = None
 latest_review_reasons = []
 latest_report = None
 
@@ -1211,34 +1202,6 @@ def annotate_result(frame, merged, res):
     return annotated, lines
 
 
-def save_debug_images(ddir, frames, res):
-    """(DEBUG, v4) dets_F<n>.jpg: moi detection sau dedup kem id; cluster_map.jpg: cluster + trang thai
-    (xanh = da xac nhan, cam = cho xac minh, do = bi loai) tren frame tot nhat."""
-    tr = res.get("trace")
-    if not tr:
-        return
-    for i, fr in enumerate(frames):
-        img = fr.copy()
-        k = max(1.0, img.shape[1] / 1920.0)
-        for d in res["frame_detections"][i]:
-            x1, y1, x2, y2 = [int(round(v)) for v in d["box"]]
-            cv2.rectangle(img, (x1, y1), (x2, y2), (255, 200, 0), max(1, int(round(2 * k))))
-            cv2.putText(img, f"{d['id']} {d['confidence']:.2f}", (x1, max(12, y1 - 4)),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.45 * k, (255, 200, 0), max(1, int(round(k))))
-        cv2.imwrite(str(ddir / f"dets_F{i + 1}.jpg"), img)
-    img = res["best_frame"].copy()
-    k = max(1.0, img.shape[1] / 1920.0)
-    colors = {"confirmed": (0, 255, 0), "pending": PENDING_BGR, "rejected": (0, 0, 255)}
-    for c in tr["clusters"]:
-        if c["status"] not in colors:
-            continue
-        x1, y1, x2, y2 = c["box"]
-        cv2.rectangle(img, (x1, y1), (x2, y2), colors[c["status"]], max(1, int(round(2 * k))))
-        cv2.putText(img, f"{c['id']} n={len(c['frames'])}", (x1, max(12, y1 - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5 * k, colors[c["status"]], max(1, int(round(k))))
-    cv2.imwrite(str(ddir / "cluster_map.jpg"), img)
-
-
 def build_report(res, filename, frame_shape):
     h, w = frame_shape[:2]
     x1, y1, x2, y2 = get_roi_px(w, h)
@@ -1289,44 +1252,24 @@ def build_report(res, filename, frame_shape):
 
 
 # ==================================================
-# 4. LUU FILE
+# 4. KET QUA PHIEN DEM
 # ==================================================
-def save_raw_png(path, frame):
-    if not cv2.imwrite(str(path), frame):
-        raise RuntimeError(f"Khong luu duoc anh RAW: {path}")
-
-
-def next_image_number(folder, prefix):
-    numbers = []
-    for path in folder.glob(f"{prefix}_*.jpg"):
-        suffix = path.stem[len(prefix) + 1:]
-        if suffix.isdigit():
-            numbers.append(int(suffix))
-    return max(numbers, default=0) + 1
-
-
-def save_review_pair(raw_frame, result_path):
-    with file_lock:
-        number = next_image_number(REVIEW_DIR, "review")
-        raw_path = REVIEW_DIR / f"review_{number}_raw.png"
-        annotated_path = REVIEW_DIR / f"review_{number}.jpg"
-        save_raw_png(raw_path, raw_frame)
-        try:
-            shutil.copy2(result_path, annotated_path)
-            sidecar = Path(result_path).with_suffix(".json")
-            if sidecar.is_file():
-                shutil.copy2(sidecar, REVIEW_DIR / f"review_{number}.json")
-        except Exception:
-            raw_path.unlink(missing_ok=True)
-            raise
-    return raw_path, annotated_path
+def save_report(report):
+    path = REPORT_DIR / Path(report["result_filename"]).with_suffix(".json")
+    temporary_path = path.with_suffix(".tmp")
+    REPORT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        temporary_path.write_text(json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
+        temporary_path.replace(path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
 
 
 def process_count_session(frames, current_session_id, capture=None):
     global session_state, session_message
     global latest_counts, latest_total, latest_detections, latest_recovered
-    global latest_result_path, latest_result_filename
-    global latest_raw_path, latest_review_frame, latest_review_metadata, latest_review_reasons
+    global latest_result_jpeg, latest_result_filename
+    global latest_review_frame, latest_review_reasons
     global latest_report
     try:
         if not frames:
@@ -1340,57 +1283,37 @@ def process_count_session(frames, current_session_id, capture=None):
             log(line)
         log("============================================\n")
 
-        with file_lock:
-            number = next_image_number(SAVE_DIR, "result")
-            filename = f"result_{number}.jpg"
-            output_path = SAVE_DIR / filename
-            if not cv2.imwrite(str(output_path), annotated):
-                raise RuntimeError("Khong luu duoc anh ket qua.")
+        ok, encoded = cv2.imencode(".jpg", annotated)
+        if not ok:
+            raise RuntimeError("Khong ma hoa duoc anh ket qua.")
 
+        filename = f"result_{datetime.now():%Y%m%d_%H%M%S_%f}_{current_session_id}.jpg"
         report = build_report(res, filename, best_frame.shape)
         try:
-            ddir = None
-            if DEBUG:
-                ddir = DEBUG_DIR / f"session_{current_session_id}_{datetime.now():%Y%m%d_%H%M%S}"
-                ddir.mkdir(parents=True, exist_ok=True)
-                report["debug_dir"] = str(ddir)
-                for i, fr in enumerate(frames, 1):
-                    save_raw_png(ddir / f"frame_{i}.png", fr)    # dau vao cho tools/test_*.py
-                save_debug_images(ddir, frames, res)
-            output_path.with_suffix(".json").write_text(
-                json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-            if ddir is not None:
-                (ddir / "report.json").write_text(
-                    json.dumps(report, ensure_ascii=False, indent=1), encoding="utf-8")
-        except Exception as exc:  # log phu khong duoc lam hong phien dem
-            log(f"[WARN] Khong ghi duoc JSON/debug: {exc}")
+            save_report(report)
+        except (OSError, TypeError, ValueError) as exc:
+            log(f"[WARN] Khong ghi duoc bao cao JSON: {exc}")
 
         reasons = res["reasons"]
-        raw_path = None
         if reasons:
-            raw_path, _ = save_review_pair(best_frame, output_path)
             log(f"[REVIEW] {len(reasons)} flags: {reasons}")
-        else:
-            log("[REVIEW] No warning. RAW kept in RAM for manual review.")
 
         n_rec = res["pending"]
         with lock:
             if current_session_id != session_id or not camera_enabled:
                 return
-            latest_raw_path = raw_path
             latest_review_frame = best_frame.copy()
-            latest_review_metadata = {"result_filename": filename}
             latest_review_reasons = reasons
             latest_counts = dict(counts)
             latest_total = total
             latest_detections = res["total"]
             latest_recovered = n_rec
             latest_report = report
-            latest_result_path = output_path.resolve()
+            latest_result_jpeg = encoded.tobytes()
             latest_result_filename = filename
             session_state = "done"
             session_message = (f"Hoan tat: {total} phat hien ({res['confirmed']} da xac nhan, "
-                               f"{n_rec} cho xac minh). Da luu anh {filename}")
+                               f"{n_rec} cho xac minh).")
     except Exception as exc:
         log(f"[ERROR] process_count_session: {exc!r}")
         with lock:
@@ -1419,7 +1342,7 @@ def _abort_session_locked(message):
 
 def camera_worker():
     global camera_enabled, camera_ready, camera_status
-    global latest_frame, latest_jpeg
+    global latest_jpeg
     global session_state, session_message
     global sample_frames, sample_meta, sample_info, sampling_t0, prev_sig, last_sample_time
 
@@ -1501,7 +1424,6 @@ def camera_worker():
             if frame is not None:
                 sig = frame_signature(frame) if want_sample else None
                 with lock:
-                    latest_frame = frame   # khong copy: moi retrieve la mot mang moi; noi can sua thi tu copy
                     if want_sample and session_state == "sampling":
                         diff = None if (prev_sig is None or sig is None) else signature_diff(sig, prev_sig)
                         motion_check = (now - sampling_t0) < SAMPLE_TIMEOUT
@@ -1608,8 +1530,8 @@ def start_count():
     global session_id, session_state, session_message
     global countdown_deadline, sample_frames
     global latest_counts, latest_total, latest_detections, latest_recovered
-    global latest_result_path, latest_result_filename
-    global latest_raw_path, latest_review_frame, latest_review_metadata, latest_review_reasons
+    global latest_result_jpeg, latest_result_filename
+    global latest_review_frame, latest_review_reasons
     global latest_report
     with lock:
         if not camera_enabled or not camera_ready:
@@ -1625,11 +1547,9 @@ def start_count():
         latest_total = 0
         latest_detections = 0
         latest_recovered = 0
-        latest_result_path = None
+        latest_result_jpeg = None
         latest_result_filename = None
-        latest_raw_path = None
         latest_review_frame = None
-        latest_review_metadata = None
         latest_review_reasons = []
         latest_report = None
     return jsonify(ok=True, message="Bắt đầu đếm ngược 3 giây")
@@ -1670,7 +1590,7 @@ def get_counts():
             camera_status=camera_status, camera_ready=camera_ready,
             session_state=session_state, session_message=session_message,
             countdown_remaining=countdown_remaining, result_filename=latest_result_filename,
-            raw_filename=latest_raw_path.name if latest_raw_path else None,
+            raw_filename=None,
             review_required=bool(latest_review_reasons), review_reasons=latest_review_reasons,
         )
 
@@ -1688,44 +1608,16 @@ def last_report():
 @app.route("/latest_result")
 def latest_result():
     with lock:
-        path = latest_result_path
-    if path is None or not Path(path).is_file():
+        data = latest_result_jpeg
+    if data is None:
         return jsonify(ok=False, message="Chưa có ảnh kết quả"), 404
-    return send_file(path, mimetype="image/jpeg")
+    return Response(data, mimetype="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/save", methods=["POST"])
-def save_image():
-    with lock:
-        frame = latest_frame.copy() if latest_frame is not None else None
-    if frame is None:
-        return jsonify(ok=False, message="Chưa có hình ảnh để lưu"), 400
-    filename = datetime.now().strftime("manual_%Y%m%d_%H%M%S_%f.jpg")
-    path = SAVE_DIR / filename
-    if not cv2.imwrite(str(path), frame):
-        return jsonify(ok=False, message="Không lưu được ảnh"), 500
-    return jsonify(ok=True, message="Đã lưu ảnh camera hiện tại", filename=filename)
-
-
 @app.route("/save_review", methods=["POST"])
-def save_review():
-    global latest_raw_path, latest_review_reasons
-    with lock:
-        raw_frame = latest_review_frame.copy() if latest_review_frame is not None else None
-        result_path = latest_result_path
-        existing_raw = latest_raw_path
-    if raw_frame is None or result_path is None or not result_path.is_file():
-        return jsonify(ok=False, message="Chua co phien dem de review"), 404
-    if existing_raw is not None and existing_raw.is_file():
-        return jsonify(ok=True, message="Phien nay da duoc luu review", raw_filename=existing_raw.name)
-    raw_path, annotated_path = save_review_pair(raw_frame, result_path)
-    with lock:
-        if latest_result_path == result_path:
-            latest_raw_path = raw_path
-            if "manual_review" not in latest_review_reasons:
-                latest_review_reasons = latest_review_reasons + ["manual_review"]
-    return jsonify(ok=True, message="Da luu 2 anh vao review",
-                   raw_filename=raw_path.name, annotated_filename=annotated_path.name)
+def image_saving_disabled():
+    return jsonify(ok=False, message="Chức năng lưu ảnh đã tắt"), 410
 
 
 @app.route("/latest_raw")
@@ -1737,7 +1629,7 @@ def latest_raw():
     ok, encoded = cv2.imencode(".png", frame)
     if not ok:
         return jsonify(ok=False, message="Khong ma hoa duoc RAW"), 500
-    return Response(encoded.tobytes(), mimetype="image/png")
+    return Response(encoded.tobytes(), mimetype="image/png", headers={"Cache-Control": "no-store"})
 
 
 if __name__ == "__main__":
