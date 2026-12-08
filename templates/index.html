@@ -56,6 +56,10 @@ body {
 /* ---------- video ---------- */
 .video { position: relative; aspect-ratio: 16 / 9; background: #0e141a; border-radius: 12px; overflow: hidden; }
 .video img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.video.phone-active { aspect-ratio: auto; }
+.phone-preview { position: relative; width: min(100%, var(--phone-width, 100%)); margin: 0 auto; }
+.phone-preview video { display: block; width: 100%; }
+.phone-roi { position: absolute; border: 2px solid #1fd15f; pointer-events: none; }
 .video-empty {
   position: absolute; inset: 0; display: grid; place-content: center; text-align: center;
   color: #9fb0bf; font-size: 15px; gap: 4px;
@@ -136,6 +140,7 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
 
 /* ---------- result image ---------- */
 .tabs { display: inline-flex; background: #eef1f5; border-radius: 10px; padding: 3px; }
+.source-tabs { margin-bottom: 16px; }
 .tab { border: 0; background: transparent; padding: 6px 14px; border-radius: 8px; font: inherit; font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer; }
 .tab.active { background: #fff; color: var(--text); box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
 .shot { position: relative; aspect-ratio: 16 / 9; background: #f0f3f6; border-radius: 12px; overflow: hidden; display: grid; place-items: center; }
@@ -175,7 +180,7 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
       <div class="logo">CV</div>
       <div>
         <h1>Hệ thống đếm linh kiện</h1>
-        <p>YOLO · Hikvision RTSP · Đai ốc / Ốc vít / Long đền</p>
+        <p>YOLO · Đai ốc / Ốc vít / Long đền</p>
       </div>
     </div>
     <div class="top-right">
@@ -184,28 +189,39 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
     </div>
   </header>
 
+  <div class="tabs source-tabs" role="group" aria-label="Nguồn camera">
+    <button type="button" class="tab active" id="sourceIp" aria-pressed="true">Camera IP</button>
+    <button type="button" class="tab" id="sourcePhone" aria-pressed="false">Điện thoại</button>
+  </div>
+
   <div class="grid">
 
     <!-- ========== CỘT TRÁI ========== -->
     <div class="col">
       <section class="card">
         <div class="card-head">
-          <h2>Camera trực tiếp</h2>
+          <h2 id="cameraTitle">Camera trực tiếp</h2>
           <span class="hint">Khung xanh lá = vùng AI xử lý</span>
         </div>
-        <div class="video">
+        <div class="video" id="videoPanel">
           <img id="video" alt="Camera trực tiếp" hidden>
+          <div class="phone-preview" id="phonePreview" hidden>
+            <video id="phoneVideo" autoplay muted playsinline aria-label="Camera điện thoại trực tiếp"></video>
+            {% if phone_roi %}
+            <div class="phone-roi" style="inset: {{ phone_roi[1] * 100 }}% {{ (1 - phone_roi[2]) * 100 }}% {{ (1 - phone_roi[3]) * 100 }}% {{ phone_roi[0] * 100 }}%" aria-hidden="true"></div>
+            {% endif %}
+          </div>
           <div class="video-empty" id="videoEmpty">
             <div>Camera đang tắt</div>
-            <small>Nhấn “Bật camera” để bắt đầu</small>
+            <small id="videoHint">Nhấn “Bật camera” để bắt đầu</small>
           </div>
           <div class="vbadge" id="vbadge" hidden><i class="spinner"></i><span id="vbadgeText"></span></div>
         </div>
         <div class="controls">
           <button class="btn" id="btnStart">Bật camera</button>
-          <button class="btn" id="btnStop">Tắt camera</button>
+          <button class="btn" id="btnStop" disabled>Tắt camera</button>
           <span class="spacer"></span>
-          <button class="btn primary" id="btnCount">Bắt đầu đếm</button>
+          <button class="btn primary" id="btnCount" disabled>Bắt đầu đếm</button>
         </div>
       </section>
 
@@ -311,6 +327,13 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
   var shownKey = "";
   var toastTimer = null;
   var last = {};
+  var source = "ip";
+  var ipData = { camera_status: "Đã dừng" };
+  var phoneConfig = {{ phone_capture | tojson }};
+  var phoneData = { profile: phoneConfig.profile, camera_status: "Đã dừng", session_state: "idle" };
+  var phoneStream = null;
+  var phoneGeneration = 0;
+  var phoneUpload = null;
 
   function toast(msg, bad) {
     var t = $("toast");
@@ -328,22 +351,187 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
 
   function setVideoSrc() { $("video").src = "/video_feed?t=" + Date.now(); }
 
+  function updatePhone(changes) {
+    Object.assign(phoneData, changes);
+    if (source === "phone") render(phoneData);
+  }
+
+  function clearPhoneResult() {
+    if (phoneData.result_url) URL.revokeObjectURL(phoneData.result_url);
+    if (phoneData.raw_url) URL.revokeObjectURL(phoneData.raw_url);
+    Object.assign(phoneData, { result_filename: null, result_url: null, raw_url: null });
+  }
+
+  function stopPhone() {
+    phoneGeneration++;
+    if (phoneUpload) phoneUpload.abort();
+    phoneUpload = null;
+    if (phoneStream) phoneStream.getTracks().forEach(function (track) { track.stop(); });
+    phoneStream = null;
+    $("phoneVideo").srcObject = null;
+    clearPhoneResult();
+    updatePhone({ camera_status: "Đã dừng", camera_ready: false, camera_starting: false,
+                  session_state: "idle", session_message: "" });
+  }
+
+  function showPhoneError(message) {
+    updatePhone({ session_state: "error", session_message: message });
+    toast(message, true);
+  }
+
+  $("phoneVideo").addEventListener("resize", function () {
+    if (this.videoWidth && this.videoHeight) {
+      $("phonePreview").style.setProperty("--phone-width", (55 * this.videoWidth / this.videoHeight) + "svh");
+    }
+  });
+
+  async function startPhone() {
+    if (phoneStream || phoneData.camera_starting) return;
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showPhoneError(window.isSecureContext ? "Trình duyệt không hỗ trợ camera." :
+        "Mở trang bằng HTTPS trên điện thoại để cấp quyền camera.");
+      return;
+    }
+    var generation = ++phoneGeneration;
+    updatePhone({ camera_status: "Đang mở camera điện thoại…", camera_starting: true,
+                  session_state: "idle", session_message: "Hãy cho phép trình duyệt sử dụng camera." });
+    var video = $("phoneVideo");
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+      });
+      if (generation !== phoneGeneration) {
+        stream.getTracks().forEach(function (track) { track.stop(); });
+        return;
+      }
+      phoneStream = stream;
+      stream.getVideoTracks()[0].addEventListener("ended", function () {
+        if (generation !== phoneGeneration) return;
+        stopPhone();
+        showPhoneError("Camera điện thoại đã ngắt. Hãy bật lại camera.");
+      });
+      video.srcObject = stream;
+      // iOS needs the inline video to be visible before playback starts.
+      $("phonePreview").hidden = false;
+      await video.play();
+      if (generation !== phoneGeneration) return;
+      updatePhone({ camera_status: "Camera điện thoại đang bật", camera_ready: true, camera_starting: false });
+      countPhone();
+    } catch (error) {
+      if (generation !== phoneGeneration) return;
+      stopPhone();
+      var messages = {
+        NotAllowedError: "Hãy cho phép dùng camera trong trình duyệt rồi bật lại.",
+        NotFoundError: "Không tìm thấy camera trên thiết bị này.",
+        NotReadableError: "Không mở được camera. Hãy đóng ứng dụng khác đang dùng camera rồi thử lại."
+      };
+      showPhoneError(messages[error.name] || "Không mở được camera điện thoại. Hãy thử lại.");
+    }
+  }
+
+  function delay(ms) { return new Promise(function (resolve) { setTimeout(resolve, ms); }); }
+
+  function photoUrl(encoded) {
+    var bytes = Uint8Array.from(atob(encoded), function (char) { return char.charCodeAt(0); });
+    return URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+  }
+
+  async function countPhone() {
+    if (!phoneData.camera_ready || ["countdown", "sampling", "processing"].includes(phoneData.session_state)) return;
+    var generation = phoneGeneration;
+    clearPhoneResult();
+    try {
+      for (var seconds = phoneConfig.countdown; seconds > 0; seconds--) {
+        updatePhone({ session_state: "countdown", session_message: "Giữ yên điện thoại. Bắt đầu đếm sau " + seconds + " giây…" });
+        await delay(1000);
+        if (generation !== phoneGeneration) return;
+      }
+
+      updatePhone({ session_state: "sampling", session_message: "Đang lấy " + phoneConfig.count + " khung hình…" });
+      await delay(phoneConfig.settle_ms);
+      if (generation !== phoneGeneration) return;
+      var video = $("phoneVideo");
+      var width = video.videoWidth, height = video.videoHeight;
+      if (!width || !height) throw new Error("Camera chưa có hình. Hãy đếm lại.");
+      var scale = Math.min(1, phoneConfig.max_edge / Math.max(width, height));
+      var canvas = document.createElement("canvas");
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      var context = canvas.getContext("2d");
+      var body = new FormData();
+      for (var i = 0; i < phoneConfig.count; i++) {
+        if (i > 0) await delay(phoneConfig.interval_ms);
+        if (generation !== phoneGeneration) return;
+        if (video.videoWidth !== width || video.videoHeight !== height) {
+          throw new Error("Chiều camera vừa thay đổi. Hãy giữ yên điện thoại và đếm lại.");
+        }
+        if (video.readyState < 2) throw new Error("Camera bị gián đoạn. Hãy đếm lại.");
+        context.drawImage(video, 0, 0, canvas.width, canvas.height);
+        var photo = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", 0.9); });
+        if (generation !== phoneGeneration) return;
+        if (!photo) throw new Error("Không chụp được khung hình. Hãy đếm lại.");
+        body.append("frames", photo, "frame.jpg");
+      }
+
+      updatePhone({ session_state: "processing", session_message: "Đang nhận diện linh kiện…" });
+      phoneUpload = new AbortController();
+      var response = await fetch("/phone/count", { method: "POST", body: body, signal: phoneUpload.signal });
+      var data = await response.json().catch(function () { return {}; });
+      if (generation !== phoneGeneration) return;
+      if (!response.ok || !data.ok) throw new Error(data.message || "Máy chủ không xử lý được ảnh. Hãy đếm lại.");
+      updatePhone({ ...data, session_state: "done", result_url: photoUrl(data.result_image),
+                    raw_url: photoUrl(data.raw_image), result_image: null, raw_image: null });
+    } catch (error) {
+      if (generation === phoneGeneration) {
+        showPhoneError(error instanceof TypeError ? "Không kết nối được máy chủ. Hãy đếm lại." : error.message);
+      }
+    } finally {
+      if (generation === phoneGeneration) phoneUpload = null;
+    }
+  }
+
+  function selectSource(next) {
+    if (source === next) return;
+    source = next;
+    var phone = next === "phone";
+    $("sourceIp").classList.toggle("active", !phone);
+    $("sourcePhone").classList.toggle("active", phone);
+    $("sourceIp").setAttribute("aria-pressed", !phone);
+    $("sourcePhone").setAttribute("aria-pressed", phone);
+    shownKey = "";
+    if (phone) {
+      $("video").removeAttribute("src");
+      render(phoneData);
+      startPhone();
+    } else {
+      stopPhone();
+      render(ipData);
+    }
+  }
+
+  $("sourceIp").onclick = function () { selectSource("ip"); };
+  $("sourcePhone").onclick = function () { selectSource("phone"); };
+  window.addEventListener("pagehide", stopPhone);
+
   $("btnStart").onclick = function () {
+    if (source === "phone") return startPhone();
     post("/start").then(function (r) {
       toast(r.j.message || (r.ok ? "Đang khởi động camera..." : "Không bật được camera"), !r.ok);
-      if (r.ok) setVideoSrc();
+      if (r.ok && source === "ip") setVideoSrc();
     });
   };
   $("btnStop").onclick = function () {
+    if (source === "phone") return stopPhone();
     post("/stop").then(function (r) {
       toast(r.j.message || "Đã yêu cầu dừng camera", !r.ok);
       $("video").removeAttribute("src");
     });
   };
   $("btnCount").onclick = function () {
+    if (source === "phone") return countPhone();
     post("/start_count").then(function (r) { toast(r.j.message || "Bắt đầu đếm", !r.ok); });
   };
-  var tabs = document.querySelectorAll(".tab");
+  var tabs = document.querySelectorAll(".tab[data-view]");
   Array.prototype.forEach.call(tabs, function (tab) {
     tab.onclick = function () {
       view = tab.getAttribute("data-view");
@@ -363,7 +551,8 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
     }
     if (key === shownKey) return;
     shownKey = key;
-    var url = (view === "raw" ? "/latest_raw" : "/latest_result") + "?t=" + Date.now();
+    var url = source === "phone" ? (view === "raw" ? last.raw_url : last.result_url) :
+      (view === "raw" ? "/latest_raw" : "/latest_result") + "?t=" + Date.now();
     $("shotImg").src = url;
     $("shotLink").href = url;
     $("shotLink").hidden = false;
@@ -380,6 +569,7 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
 
   function render(d) {
     last = d;
+    var phone = source === "phone";
     var state = d.session_state || "idle";
     var busy = state === "countdown" || state === "sampling" || state === "processing";
     var stopped = (d.camera_status === "Đã dừng");
@@ -390,9 +580,14 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
     var pill = $("camPill");
     pill.className = "pill " + (d.camera_ready ? "ok" : (stopped ? "" : "warn"));
     $("camText").textContent = d.camera_status || "–";
-    $("video").hidden = stopped;
-    $("videoEmpty").hidden = !stopped;
-    if (!stopped && !$("video").getAttribute("src")) setVideoSrc();
+    $("cameraTitle").textContent = phone ? "Camera điện thoại" : "Camera trực tiếp";
+    $("video").hidden = phone || stopped;
+    $("phonePreview").hidden = !phone || !d.camera_ready;
+    $("videoPanel").classList.toggle("phone-active", phone && d.camera_ready);
+    $("videoEmpty").hidden = phone ? d.camera_ready : !stopped;
+    $("videoHint").textContent = phone && d.camera_starting ? "Cho phép dùng camera để bắt đầu đếm" :
+      "Nhấn “Bật camera” để bắt đầu";
+    if (!phone && !stopped && !$("video").getAttribute("src")) setVideoSrc();
 
     $("btnStart").disabled = !stopped;
     $("btnStop").disabled = stopped;
@@ -474,11 +669,23 @@ details.review ul { margin: 8px 0 0; padding-left: 18px; color: var(--muted); }
 
   var offline = false;
   function poll() {
+    if (source === "phone") {
+      setTimeout(poll, 600);
+      return;
+    }
     fetch("/counts", { cache: "no-store" })
       .then(function (r) { return r.json(); })
-      .then(function (d) { offline = false; render(d); })
+      .then(function (d) {
+        offline = false;
+        ipData = d;
+        if (source === "ip") render(d);
+      })
       .catch(function () {
-        if (!offline) { offline = true; $("camText").textContent = "Mất kết nối máy chủ"; $("camPill").className = "pill bad"; }
+        if (!offline && source === "ip") {
+          offline = true;
+          $("camText").textContent = "Mất kết nối máy chủ";
+          $("camPill").className = "pill bad";
+        }
       })
       .then(function () { setTimeout(poll, 600); });
   }

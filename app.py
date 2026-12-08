@@ -9,16 +9,19 @@ load_dotenv(Path(__file__).resolve().parent / ".env")
 os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "rtsp_transport;tcp")
 
 import cv2
+import base64
 import json
 import math
 import time
 import unicodedata
 from collections import Counter, defaultdict
 from datetime import datetime
+from io import BytesIO
 from threading import Lock, Thread
 from urllib.parse import quote
 
-from flask import Flask, Response, jsonify, redirect, render_template
+from flask import Flask, Response, jsonify, redirect, render_template, request
+from werkzeug.exceptions import RequestEntityTooLarge
 try:
     import numpy as np
     from PIL import Image, ImageDraw, ImageFont   # ve chu tieng Viet co dau (cv2.putText khong ho tro)
@@ -82,6 +85,8 @@ PREVIEW_MAX_W = 1280                  # preview thu nho truoc khi encode JPEG ->
 
 WEB_HOST = os.getenv("WEB_HOST", "0.0.0.0")
 WEB_PORT = int(os.getenv("WEB_PORT", "5001"))  # 5000 da dung cho du an "camera"
+WEB_TLS_CERT = os.getenv("WEB_TLS_CERT")
+WEB_TLS_KEY = os.getenv("WEB_TLS_KEY")
 
 # v4 la profile mac dinh (on dinh hoa). v3 = hanh vi cu, giu lai de so sanh A/B: COUNT_PROFILE=v3
 PROFILE = os.getenv("COUNT_PROFILE", "v4").strip().lower()
@@ -134,6 +139,8 @@ COUNTDOWN_SECONDS = 3
 SAMPLE_COUNT = 5
 SAMPLE_INTERVAL = 0.15
 IOU_THRESHOLD = 0.30
+PHONE_MAX_EDGE = 1920
+PHONE_MAX_UPLOAD = 8 * 1024 * 1024
 
 # ---- v4: thu frame on dinh ----
 SETTLE_SECONDS = _env_float("SETTLE_SECONDS", 0.4)   # bo qua frame ngay sau countdown (decoder/AE on dinh)
@@ -152,6 +159,7 @@ if not MODEL_PATH.exists():
 
 model = YOLO(str(MODEL_PATH))
 lock = Lock()
+count_lock = Lock()
 
 
 def detect_e2e_kwargs():
@@ -193,14 +201,8 @@ countdown_deadline = 0.0
 
 latest_jpeg = None
 
-latest_counts = {}
-latest_total = 0
-latest_detections = 0
-latest_recovered = 0
 latest_result_jpeg = None
-latest_result_filename = None
 latest_review_frame = None
-latest_review_reasons = []
 latest_report = None
 
 sample_frames = []
@@ -1265,55 +1267,67 @@ def save_report(report):
         temporary_path.unlink(missing_ok=True)
 
 
-def process_count_session(frames, current_session_id, capture=None):
-    global session_state, session_message
-    global latest_counts, latest_total, latest_detections, latest_recovered
-    global latest_result_jpeg, latest_result_filename
-    global latest_review_frame, latest_review_reasons
-    global latest_report
+def make_count_result(frames, identifier, capture=None):
+    if not frames:
+        raise RuntimeError("Khong thu thap duoc frame.")
+    res = run_counting_pipeline(frames, make_cfg(), capture)
+    annotated, lines = annotate_result(res["best_frame"], res["merged"], res)
+
+    log(f"\n========== KET QUA DEM ({len(frames)} FRAME, profile={res['cfg']['name']}) ==========")
+    for line, _ in lines:
+        log(line)
+    log("============================================\n")
+
+    ok, encoded = cv2.imencode(".jpg", annotated)
+    if not ok:
+        raise RuntimeError("Khong ma hoa duoc anh ket qua.")
+
+    filename = f"result_{datetime.now():%Y%m%d_%H%M%S_%f}_{identifier}.jpg"
+    report = build_report(res, filename, res["best_frame"].shape)
     try:
-        if not frames:
-            raise RuntimeError("Khong thu thap duoc frame.")
-        res = run_counting_pipeline(frames, make_cfg(), capture)
-        merged, best_frame, counts, total = res["merged"], res["best_frame"], res["counts"], res["total"]
-        annotated, lines = annotate_result(best_frame, merged, res)
+        save_report(report)
+    except (OSError, TypeError, ValueError) as exc:
+        log(f"[WARN] Khong ghi duoc bao cao JSON: {exc}")
 
-        log(f"\n========== KET QUA DEM ({len(frames)} FRAME, profile={res['cfg']['name']}) ==========")
-        for line, _ in lines:
-            log(line)
-        log("============================================\n")
+    if res["reasons"]:
+        log(f"[REVIEW] {len(res['reasons'])} flags: {res['reasons']}")
+    return res["best_index"], report, encoded.tobytes()
 
-        ok, encoded = cv2.imencode(".jpg", annotated)
-        if not ok:
-            raise RuntimeError("Khong ma hoa duoc anh ket qua.")
 
-        filename = f"result_{datetime.now():%Y%m%d_%H%M%S_%f}_{current_session_id}.jpg"
-        report = build_report(res, filename, best_frame.shape)
-        try:
-            save_report(report)
-        except (OSError, TypeError, ValueError) as exc:
-            log(f"[WARN] Khong ghi duoc bao cao JSON: {exc}")
+def count_status(report):
+    rep = report or {}
+    reasons = rep.get("review_reasons", [])
+    return dict(
+        counts=rep.get("counts", {}), total=rep.get("total", 0), detections=rep.get("total", 0),
+        confirmed=rep.get("confirmed", 0), pending=rep.get("pending", 0),
+        rejected=rep.get("rejected_count"), counts_confirmed=rep.get("counts_confirmed", {}),
+        counts_pending=rep.get("counts_pending", {}), pending_items=rep.get("pending_items", []),
+        recovered=rep.get("pending", 0), profile=PROFILE, result_filename=rep.get("result_filename"),
+        raw_filename=None, review_required=bool(reasons), review_reasons=reasons,
+    )
 
-        reasons = res["reasons"]
-        if reasons:
-            log(f"[REVIEW] {len(reasons)} flags: {reasons}")
 
-        n_rec = res["pending"]
+def completion_message(report):
+    return (f"Hoàn tất: {report['total']} phát hiện ({report['confirmed']} đã xác nhận, "
+            f"{report['pending']} chờ xác minh).")
+
+
+def process_count_session(frames, current_session_id, capture=None):
+    global session_state, session_message, latest_result_jpeg, latest_review_frame, latest_report
+    try:
+        with count_lock:
+            with lock:
+                if current_session_id != session_id or not camera_enabled:
+                    return
+            best_index, report, jpeg = make_count_result(frames, current_session_id, capture)
         with lock:
             if current_session_id != session_id or not camera_enabled:
                 return
-            latest_review_frame = best_frame.copy()
-            latest_review_reasons = reasons
-            latest_counts = dict(counts)
-            latest_total = total
-            latest_detections = res["total"]
-            latest_recovered = n_rec
+            latest_review_frame = frames[best_index].copy()
             latest_report = report
-            latest_result_jpeg = encoded.tobytes()
-            latest_result_filename = filename
+            latest_result_jpeg = jpeg
             session_state = "done"
-            session_message = (f"Hoan tat: {total} phat hien ({res['confirmed']} da xac nhan, "
-                               f"{n_rec} cho xac minh).")
+            session_message = completion_message(report)
     except Exception as exc:
         log(f"[ERROR] process_count_session: {exc!r}")
         with lock:
@@ -1491,7 +1505,12 @@ def camera_worker():
 @app.route("/pick")
 def pick():
     """Giao dien chinh nam o /pick."""
-    return render_template("index.html")
+    return render_template(
+        "index.html", phone_roi=[ROI_X1, ROI_Y1, ROI_X2, ROI_Y2] if USE_ROI else None,
+        phone_capture=dict(count=SAMPLE_COUNT, countdown=COUNTDOWN_SECONDS,
+                           settle_ms=int(SETTLE_SECONDS * 1000), interval_ms=int(SAMPLE_INTERVAL * 1000),
+                           max_edge=PHONE_MAX_EDGE, profile=PROFILE),
+    )
 
 
 @app.route("/")
@@ -1529,10 +1548,7 @@ def stop_camera():
 def start_count():
     global session_id, session_state, session_message
     global countdown_deadline, sample_frames
-    global latest_counts, latest_total, latest_detections, latest_recovered
-    global latest_result_jpeg, latest_result_filename
-    global latest_review_frame, latest_review_reasons
-    global latest_report
+    global latest_result_jpeg, latest_review_frame, latest_report
     with lock:
         if not camera_enabled or not camera_ready:
             return jsonify(ok=False, message="Hãy bật camera và đợi camera sẵn sàng."), 400
@@ -1543,16 +1559,51 @@ def start_count():
         session_message = "Chuẩn bị đếm ngược 3 giây..."
         countdown_deadline = time.monotonic() + COUNTDOWN_SECONDS
         sample_frames = []
-        latest_counts = {}
-        latest_total = 0
-        latest_detections = 0
-        latest_recovered = 0
         latest_result_jpeg = None
-        latest_result_filename = None
         latest_review_frame = None
-        latest_review_reasons = []
         latest_report = None
     return jsonify(ok=True, message="Bắt đầu đếm ngược 3 giây")
+
+
+@app.route("/phone/count", methods=["POST"])
+def count_phone():
+    request.max_content_length = PHONE_MAX_UPLOAD
+    try:
+        photos = request.files.getlist("frames")
+    except RequestEntityTooLarge:
+        return jsonify(ok=False, message="Dung lượng bộ ảnh camera điện thoại quá lớn."), 413
+    if len(photos) != SAMPLE_COUNT:
+        return jsonify(ok=False, message=f"Cần đủ {SAMPLE_COUNT} khung hình từ điện thoại."), 400
+    if not count_lock.acquire(blocking=False):
+        return jsonify(ok=False, message="Máy chủ đang xử lý một lượt đếm. Hãy thử đếm lại."), 409
+    try:
+        images, frames = [], []
+        try:
+            for photo in photos:
+                data = photo.read()
+                with Image.open(BytesIO(data)) as image:
+                    if image.format != "JPEG" or min(image.size) < 32 or max(image.size) > PHONE_MAX_EDGE:
+                        raise ValueError("Invalid phone frame dimensions or format")
+                frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+                if frame is None or (frames and frame.shape != frames[0].shape):
+                    raise ValueError("Unreadable or inconsistent phone frame")
+                images.append(data)
+                frames.append(frame)
+        except (OSError, ValueError, Image.DecompressionBombError, cv2.error):
+            return jsonify(ok=False, message="Khung hình không hợp lệ. Hãy giữ nguyên chiều điện thoại và đếm lại."), 400
+
+        capture = {"source": "phone", "settle_s": SETTLE_SECONDS, "interval_s": SAMPLE_INTERVAL}
+        best_index, report, jpeg = make_count_result(frames, "phone", capture)
+        return jsonify(
+            ok=True, **count_status(report), session_message=completion_message(report),
+            result_image=base64.b64encode(jpeg).decode("ascii"),
+            raw_image=base64.b64encode(images[best_index]).decode("ascii"),
+        ), 200, {"Cache-Control": "no-store"}
+    except Exception as exc:
+        log(f"[ERROR] count_phone: {exc!r}")
+        return jsonify(ok=False, message="Không thể nhận diện linh kiện. Hãy thử đếm lại."), 500
+    finally:
+        count_lock.release()
 
 
 def generate_frames():
@@ -1578,20 +1629,11 @@ def get_counts():
         countdown_remaining = 0
         if session_state == "countdown":
             countdown_remaining = max(0, math.ceil(countdown_deadline - time.monotonic()))
-        rep = latest_report or {}
         return jsonify(
-            counts=latest_counts, total=latest_total, detections=latest_detections,
-            confirmed=rep.get("confirmed", 0), pending=latest_recovered,
-            rejected=rep.get("rejected_count"),
-            counts_confirmed=rep.get("counts_confirmed", {}),
-            counts_pending=rep.get("counts_pending", {}),
-            pending_items=rep.get("pending_items", []),
-            recovered=latest_recovered, profile=PROFILE,
+            **count_status(latest_report),
             camera_status=camera_status, camera_ready=camera_ready,
             session_state=session_state, session_message=session_message,
-            countdown_remaining=countdown_remaining, result_filename=latest_result_filename,
-            raw_filename=None,
-            review_required=bool(latest_review_reasons), review_reasons=latest_review_reasons,
+            countdown_remaining=countdown_remaining,
         )
 
 
@@ -1642,4 +1684,7 @@ if __name__ == "__main__":
     if cfg0["nms_free"] and not E2E_KW:
         log("[BOOT][WARN] Khong co tham so 'end2end' trong cfg Ultralytics - dung che do mac dinh cua model. "
             "Kiem tra e2e_info.head_end2end: True = model dang chay NMS-free; False/None = can xem lai phien ban.")
-    app.run(host=WEB_HOST, port=WEB_PORT, debug=False, threaded=True)
+    if bool(WEB_TLS_CERT) != bool(WEB_TLS_KEY):
+        raise RuntimeError("Dat ca WEB_TLS_CERT va WEB_TLS_KEY de bat HTTPS.")
+    tls = (WEB_TLS_CERT, WEB_TLS_KEY) if WEB_TLS_CERT else None
+    app.run(host=WEB_HOST, port=WEB_PORT, debug=False, threaded=True, ssl_context=tls)
